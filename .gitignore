@@ -1,0 +1,15 @@
+# Visual Studio / build outputs
+.vs/
+src/bin/
+src/obj/
+*.user
+*.suo
+*.VC.db
+*.opendb
+
+# Local AI / conversation logs
+.conversations/
+
+# External SDKs (downloaded locally, not committed)
+third-party/
+.sdk-downloads/
