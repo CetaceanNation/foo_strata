@@ -159,7 +159,12 @@ public:
             ScreenToClient(wnd, &client_point);
             const int drawer_index = drawer_group_at_point(wnd, client_point);
             if (drawer_index >= 0) {
-                m_drawer_selected = drawer_index;
+                if (!is_drawer_selected(drawer_index)) {
+                    clear_selection();
+                    set_single_drawer_selection(drawer_index);
+                } else {
+                    m_drawer_selected = drawer_index;
+                }
                 show_group_context_for(wnd, m_drawer_groups[drawer_index], point, true, drawer_index);
                 return 0;
             }
@@ -167,6 +172,31 @@ public:
             if (group_index >= 0) show_group_context(wnd, group_index, point);
             else show_panel_context(wnd, point);
             return 0;
+        }
+        case WM_KEYDOWN: {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ctrl && wp == 'A') {
+                if (m_drawer_open && !m_drawer_selected_set.empty()) {
+                    m_drawer_selected_set.clear();
+                    for (size_t i = 0; i < m_drawer_groups.size(); ++i) m_drawer_selected_set.insert(static_cast<int>(i));
+                    if (!m_drawer_groups.empty() && m_drawer_selected < 0) m_drawer_selected = 0;
+                } else {
+                    m_selected_groups.clear();
+                    for (int idx : m_visible_groups) m_selected_groups.insert(idx);
+                    if (!m_visible_groups.empty() && m_selected_group < 0) m_selected_group = m_visible_groups.front();
+                }
+                InvalidateRect(wnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_ESCAPE) {
+                if (!m_selected_groups.empty() || !m_drawer_selected_set.empty()) {
+                    clear_selection();
+                    clear_drawer_selection();
+                    InvalidateRect(wnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            break;
         }
         case WM_TIMER:
             if (wp == artwork_timer) {
@@ -202,12 +232,12 @@ public:
                 snapshot.reserve(m_groups.size());
                 for (size_t i = 0; i < m_groups.size(); ++i) snapshot.emplace_back(static_cast<int>(i), m_groups[i].search_blob);
                 const auto generation = ++m_search_generation;
-                const auto query = m_search_text;
+                const auto query = fold_for_search(m_search_text);
                 m_search_worker = std::thread([wnd, generation, query, snapshot = std::move(snapshot)]() mutable {
                     auto* result = new std::vector<int>();
                     result->reserve(snapshot.size());
                     for (const auto& item : snapshot) {
-                        if (query.empty() || contains_case_insensitive(item.second, query)) result->push_back(item.first);
+                        if (query.empty() || item.second.find(query) != std::string::npos) result->push_back(item.first);
                     }
                     if (!PostMessageW(wnd, search_result_message, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(result))) delete result;
                 });
@@ -274,7 +304,7 @@ public:
             close_drawer_state();
             cancel_pending_art();
             m_art.clear(); m_art_lru.clear(); m_art_missing.clear();
-            m_selected_group = -1;
+            clear_selection();
             filter_groups_now();
             RECT rc{}; GetClientRect(wnd, &rc);
             rebuild_layout(wnd);
@@ -416,6 +446,10 @@ public:
                 }
                 return 0;
             }
+            SetFocus(wnd);
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            m_pending_collapse_click = false;
             if (m_drawer_open && client_point.y >= 64) {
                 if (PtInRect(&m_drawer_close_hit, client_point)) {
                     close_drawer(wnd);
@@ -423,39 +457,90 @@ public:
                 }
                 const int drawer_index = drawer_group_at_point(wnd, client_point);
                 if (drawer_index >= 0) {
-                    m_drawer_selected = drawer_index;
+                    clear_selection();
+                    if (shift) {
+                        const int anchor = (m_drawer_selection_anchor >= 0) ? m_drawer_selection_anchor
+                            : (m_drawer_selected >= 0 ? m_drawer_selected : drawer_index);
+                        if (!ctrl) m_drawer_selected_set.clear();
+                        const int lo = std::min(anchor, drawer_index);
+                        const int hi = std::max(anchor, drawer_index);
+                        for (int i = lo; i <= hi; ++i) m_drawer_selected_set.insert(i);
+                        m_drawer_selected = drawer_index;
+                        m_drawer_selection_anchor = anchor;
+                    } else if (ctrl) {
+                        if (is_drawer_selected(drawer_index)) {
+                            m_drawer_selected_set.erase(drawer_index);
+                            m_drawer_selected = m_drawer_selected_set.empty() ? -1 : *m_drawer_selected_set.begin();
+                        } else {
+                            m_drawer_selected_set.insert(drawer_index);
+                            m_drawer_selected = drawer_index;
+                            m_drawer_selection_anchor = drawer_index;
+                        }
+                    } else if (is_drawer_selected(drawer_index) && m_drawer_selected_set.size() > 1) {
+                        m_drawer_selected = drawer_index;
+                        m_pending_collapse_click = true;
+                        m_pending_collapse_drawer = true;
+                        m_pending_collapse_index = drawer_index;
+                    } else {
+                        set_single_drawer_selection(drawer_index);
+                    }
                     m_drag_group_index = drawer_index;
                     m_drag_in_drawer = true;
                     m_drag_start = client_point;
                     m_drag_candidate = true;
                     SetCapture(wnd);
-                    const auto beh = g_behaviour_preferences.get();
-                    const auto action = static_cast<click_action>(m_browse_library ? beh.lib_single_click : beh.pl_single_click);
-                    if (GetKeyState(VK_CONTROL) & 0x8000) add_group_to_playlist(m_drawer_groups[drawer_index], false);
-                    else if (action != click_action::none && action != click_action::select_group)
-                        execute_click_action_on(wnd, m_drawer_groups[drawer_index], action, true, drawer_index);
+                    if (!ctrl && !shift && !m_pending_collapse_click) {
+                        const auto beh = g_behaviour_preferences.get();
+                        const auto action = static_cast<click_action>(m_browse_library ? beh.lib_single_click : beh.pl_single_click);
+                        if (action != click_action::none && action != click_action::select_group)
+                            execute_click_action_on(wnd, m_drawer_groups[drawer_index], action, true, drawer_index);
+                    }
                     InvalidateRect(wnd, nullptr, FALSE);
                     return 0;
                 }
             }
             const int group_index = group_at_point(wnd, client_point);
             if (group_index >= 0) {
-                m_selected_group = group_index;
-                m_drawer_selected = -1;
+                clear_drawer_selection();
+                if (shift) {
+                    const int anchor = (m_selection_anchor >= 0) ? m_selection_anchor
+                        : (m_selected_group >= 0 ? m_selected_group : group_index);
+                    if (!ctrl) m_selected_groups.clear();
+                    select_range_in_view(anchor, group_index);
+                    m_selected_group = group_index;
+                    m_selection_anchor = anchor;
+                } else if (ctrl) {
+                    if (is_group_selected(group_index)) {
+                        m_selected_groups.erase(group_index);
+                        m_selected_group = m_selected_groups.empty() ? -1 : *m_selected_groups.begin();
+                    } else {
+                        m_selected_groups.insert(group_index);
+                        m_selected_group = group_index;
+                        m_selection_anchor = group_index;
+                    }
+                } else if (is_group_selected(group_index) && m_selected_groups.size() > 1) {
+                    m_selected_group = group_index;
+                    m_pending_collapse_click = true;
+                    m_pending_collapse_drawer = false;
+                    m_pending_collapse_index = group_index;
+                } else {
+                    set_single_selection(group_index);
+                }
                 m_drag_group_index = group_index;
                 m_drag_in_drawer = false;
                 m_drag_start = client_point;
                 m_drag_candidate = true;
                 SetCapture(wnd);
-                const auto beh = g_behaviour_preferences.get();
-                const auto action = static_cast<click_action>(m_browse_library ? beh.lib_single_click : beh.pl_single_click);
-                if (GetKeyState(VK_CONTROL) & 0x8000) add_group_to_playlist(m_groups[group_index], false);
-                else if (action != click_action::none && action != click_action::select_group)
-                    execute_click_action(wnd, group_index, action);
+                if (!ctrl && !shift && !m_pending_collapse_click) {
+                    const auto beh = g_behaviour_preferences.get();
+                    const auto action = static_cast<click_action>(m_browse_library ? beh.lib_single_click : beh.pl_single_click);
+                    if (action != click_action::none && action != click_action::select_group)
+                        execute_click_action(wnd, group_index, action);
+                }
                 InvalidateRect(wnd, nullptr, FALSE);
-            } else if (client_point.y >= 64 && (m_selected_group >= 0 || m_drawer_selected >= 0)) {
-                m_selected_group = -1;
-                m_drawer_selected = -1;
+            } else if (client_point.y >= 64 && (!m_selected_groups.empty() || m_selected_group >= 0 || !m_drawer_selected_set.empty() || m_drawer_selected >= 0)) {
+                clear_selection();
+                clear_drawer_selection();
                 InvalidateRect(wnd, nullptr, FALSE);
             }
             return 0;
@@ -465,10 +550,15 @@ public:
             if (client_point.y < 64) return 0;
             const int drawer_index = drawer_group_at_point(wnd, client_point);
             if (drawer_index >= 0) {
-                m_drawer_selected = drawer_index;
+                if (!is_drawer_selected(drawer_index)) {
+                    clear_selection();
+                    set_single_drawer_selection(drawer_index);
+                } else {
+                    m_drawer_selected = drawer_index;
+                }
                 const auto beh = g_behaviour_preferences.get();
                 const bool mid_opens = m_browse_library ? (beh.lib_middle_toggles_group != 0) : (beh.pl_middle_toggles_group != 0);
-                if (mid_opens && enter_from_drawer(wnd, drawer_index)) return 0;
+                if (mid_opens && m_drawer_selected_set.size() <= 1 && enter_from_drawer(wnd, drawer_index)) return 0;
                 const auto action = static_cast<click_action>(m_browse_library ? beh.lib_middle_click : beh.pl_middle_click);
                 execute_click_action_on(wnd, m_drawer_groups[drawer_index], action, true, drawer_index);
                 InvalidateRect(wnd, nullptr, FALSE);
@@ -476,11 +566,15 @@ public:
             }
             const int group_index = group_at_point(wnd, client_point);
             if (group_index >= 0) {
-                m_selected_group = group_index;
-                m_drawer_selected = -1;
+                if (!is_group_selected(group_index)) {
+                    clear_drawer_selection();
+                    set_single_selection(group_index);
+                } else {
+                    m_selected_group = group_index;
+                }
                 const auto beh = g_behaviour_preferences.get();
                 const bool mid_opens = m_browse_library ? (beh.lib_middle_toggles_group != 0) : (beh.pl_middle_toggles_group != 0);
-                if (mid_opens && enter_group(group_index)) return 0;
+                if (mid_opens && m_selected_groups.size() <= 1 && enter_group(group_index)) return 0;
                 const auto action = static_cast<click_action>(m_browse_library ? beh.lib_middle_click : beh.pl_middle_click);
                 execute_click_action(wnd, group_index, action);
                 InvalidateRect(wnd, nullptr, FALSE);
@@ -516,6 +610,7 @@ public:
                     const int group_index = m_drag_group_index;
                     const bool in_drawer = m_drag_in_drawer;
                     m_drag_candidate = false;
+                    m_pending_collapse_click = false;
                     m_drag_in_drawer = false;
                     if (GetCapture() == wnd) ReleaseCapture();
                     if (in_drawer) start_drawer_group_drag(wnd, group_index);
@@ -541,12 +636,24 @@ public:
             }
             break;
         case WM_LBUTTONUP:
+            if (m_pending_collapse_click) {
+                m_pending_collapse_click = false;
+                if (m_pending_collapse_drawer) {
+                    if (m_pending_collapse_index >= 0 && static_cast<size_t>(m_pending_collapse_index) < m_drawer_groups.size())
+                        set_single_drawer_selection(m_pending_collapse_index);
+                } else {
+                    if (m_pending_collapse_index >= 0 && static_cast<size_t>(m_pending_collapse_index) < m_groups.size())
+                        set_single_selection(m_pending_collapse_index);
+                }
+                InvalidateRect(wnd, nullptr, FALSE);
+            }
             m_drag_candidate = false;
             m_drag_group_index = -1;
             if (GetCapture() == wnd) ReleaseCapture();
             return 0;
         case WM_CAPTURECHANGED:
             m_drag_candidate = false;
+            m_pending_collapse_click = false;
             return 0;
         case WM_LBUTTONDBLCLK: {
             m_drag_candidate = false;
@@ -677,7 +784,7 @@ private:
                 item->format_title(nullptr, child_key, child_key_script, nullptr);
                 child_group_keys[key_text].emplace(child_key.is_empty() ? "Unknown group" : child_key.c_str());
             }
-            group.search_blob += searchable;
+            group.search_blob += fold_for_search(std::string(searchable.c_str()));
             group.search_blob.push_back(' ');
         }
         std::sort(groups.begin(), groups.end(), [](const auto& a, const auto& b) {
@@ -871,7 +978,7 @@ private:
         m_drawer_parent_index = -1;
         m_drawer_parent_key.clear();
         m_drawer_groups.clear();
-        m_drawer_selected = -1;
+        clear_drawer_selection();
         m_drawer_section_index = -1;
         m_drawer_after_row = -1;
         m_drawer_y = 0;
@@ -979,7 +1086,7 @@ private:
         m_drawer_layer_name = preset.layers[next_layer].name;
         m_drawer_artwork = preset.layers[next_layer].artwork;
         m_drawer_groups = std::move(child_groups);
-        m_selected_group = group_index;
+        set_single_selection(group_index);
         if (wnd) {
             rebuild_layout(wnd);
             // Scroll just enough so the bottom of the drawer aligns with the bottom of the view,
@@ -1049,7 +1156,7 @@ private:
         m_current_display_mode = target_layer.display_mode;
         m_groups = std::move(child_groups);
         m_sections = std::move(child_sections);
-        m_selected_group = -1;
+        clear_selection();
         m_scroll_y = 0;
         filter_groups_now();
         cancel_pending_art();
@@ -1194,8 +1301,9 @@ private:
         ++m_search_generation;
         m_visible_groups.clear();
         m_visible_groups.reserve(m_groups.size());
+        const auto query = fold_for_search(m_search_text);
         for (size_t i = 0; i < m_groups.size(); ++i) {
-            if (m_search_text.empty() || contains_case_insensitive(m_groups[i].search_blob, m_search_text))
+            if (query.empty() || m_groups[i].search_blob.find(query) != std::string::npos)
                 m_visible_groups.push_back(static_cast<int>(i));
         }
         rebuild_sections_from_visible();
@@ -1252,7 +1360,7 @@ private:
         m_current_display_mode = target_mode;
         m_groups = std::move(child_groups);
         m_sections = std::move(child_sections);
-        m_selected_group = -1;
+        clear_selection();
         m_scroll_y = 0;
         filter_groups_now();
         m_keep_scroll_on_search_result = false;
@@ -1309,7 +1417,11 @@ private:
             m_current_artwork = presets[preset_index].layers[layer_index].artwork;
             m_current_display_mode = presets[preset_index].layers[layer_index].display_mode;
         }
-        m_selected_group = focus_key.empty() ? -1 : find_group_index_by_key(focus_key);
+        clear_selection();
+        if (!focus_key.empty()) {
+            const int found = find_group_index_by_key(focus_key);
+            if (found >= 0) set_single_selection(found);
+        }
         filter_groups_now();
         m_keep_scroll_on_search_result = false;
         cancel_pending_art();
@@ -1471,14 +1583,96 @@ private:
         return -1;
     }
 
-    void select_group_in_playlist(const library_group& group) {
-        if (m_browse_library || group.tracks.empty()) return;
+    bool is_group_selected(int group_index) const {
+        return m_selected_groups.count(group_index) != 0;
+    }
+
+    bool is_drawer_selected(int drawer_index) const {
+        return m_drawer_selected_set.count(drawer_index) != 0;
+    }
+
+    void clear_selection() {
+        m_selected_group = -1;
+        m_selection_anchor = -1;
+        m_selected_groups.clear();
+    }
+
+    void clear_drawer_selection() {
+        m_drawer_selected = -1;
+        m_drawer_selection_anchor = -1;
+        m_drawer_selected_set.clear();
+    }
+
+    void set_single_selection(int group_index) {
+        m_selected_groups.clear();
+        if (group_index >= 0 && static_cast<size_t>(group_index) < m_groups.size()) {
+            m_selected_groups.insert(group_index);
+            m_selected_group = group_index;
+            m_selection_anchor = group_index;
+        } else {
+            m_selected_group = -1;
+            m_selection_anchor = -1;
+        }
+    }
+
+    void set_single_drawer_selection(int drawer_index) {
+        m_drawer_selected_set.clear();
+        if (drawer_index >= 0 && static_cast<size_t>(drawer_index) < m_drawer_groups.size()) {
+            m_drawer_selected_set.insert(drawer_index);
+            m_drawer_selected = drawer_index;
+            m_drawer_selection_anchor = drawer_index;
+        } else {
+            m_drawer_selected = -1;
+            m_drawer_selection_anchor = -1;
+        }
+    }
+
+    void select_range_in_view(int from_group, int to_group) {
+        std::vector<int> ordered;
+        for (const auto& sec : m_sections) {
+            for (int idx : sec.visible_indices) ordered.push_back(idx);
+        }
+        int a = -1, b = -1;
+        for (int i = 0; i < static_cast<int>(ordered.size()); ++i) {
+            if (ordered[i] == from_group) a = i;
+            if (ordered[i] == to_group) b = i;
+        }
+        if (a < 0 || b < 0) {
+            m_selected_groups.insert(to_group);
+            return;
+        }
+        if (a > b) std::swap(a, b);
+        for (int i = a; i <= b; ++i) m_selected_groups.insert(ordered[i]);
+    }
+
+    std::vector<metadb_handle_ptr> collect_tracks_for_selection(bool is_drawer, const library_group& fallback) const {
+        std::vector<metadb_handle_ptr> tracks;
+        if (is_drawer) {
+            if (m_drawer_selected_set.size() <= 1) return fallback.tracks;
+            for (size_t i = 0; i < m_drawer_groups.size(); ++i) {
+                if (!is_drawer_selected(static_cast<int>(i))) continue;
+                for (const auto& t : m_drawer_groups[i].tracks) tracks.push_back(t);
+            }
+        } else {
+            if (m_selected_groups.size() <= 1) return fallback.tracks;
+            for (const auto& sec : m_sections) {
+                for (int idx : sec.visible_indices) {
+                    if (!is_group_selected(idx) || idx < 0 || static_cast<size_t>(idx) >= m_groups.size()) continue;
+                    for (const auto& t : m_groups[idx].tracks) tracks.push_back(t);
+                }
+            }
+        }
+        return tracks.empty() ? fallback.tracks : tracks;
+    }
+
+    void select_tracks_in_playlist(const std::vector<metadb_handle_ptr>& tracks) {
+        if (m_browse_library || tracks.empty()) return;
         auto playlists = playlist_manager::get();
         const auto active = playlists->get_active_playlist();
         if (active == pfc::infinite_size) return;
         playlists->playlist_clear_selection(active);
         t_size first = pfc::infinite_size;
-        for (const auto& track : group.tracks) {
+        for (const auto& track : tracks) {
             t_size index = pfc::infinite_size;
             if (playlists->playlist_find_item(active, track, index)) {
                 playlists->playlist_set_selection_single(active, index, true);
@@ -1486,6 +1680,10 @@ private:
             }
         }
         if (first != pfc::infinite_size) playlists->playlist_set_focus_item(active, first);
+    }
+
+    void select_group_in_playlist(const library_group& group) {
+        select_tracks_in_playlist(group.tracks);
     }
 
     void copy_group_title(HWND owner, const library_group& group) {
@@ -1519,11 +1717,11 @@ private:
         (void)group;
     }
 
-    void send_group_to_playlist(const library_group& group, t_size playlist, bool append) {
+    void send_tracks_to_playlist(const std::vector<metadb_handle_ptr>& tracks, t_size playlist, bool append) {
         auto playlists = playlist_manager::get();
-        if (playlist >= playlists->get_playlist_count()) return;
+        if (playlist >= playlists->get_playlist_count() || tracks.empty()) return;
         pfc::list_t<metadb_handle_ptr> items;
-        for (const auto& track : group.tracks) items.add_item(track);
+        for (const auto& track : tracks) items.add_item(track);
         if (!append) {
             playlists->playlist_clear(playlist);
             playlists->playlist_add_items(playlist, items, bit_array_true());
@@ -1531,6 +1729,10 @@ private:
         } else {
             playlists->playlist_insert_items(playlist, playlists->playlist_get_item_count(playlist), items, bit_array_true());
         }
+    }
+
+    void send_group_to_playlist(const library_group& group, t_size playlist, bool append) {
+        send_tracks_to_playlist(group.tracks, playlist, append);
     }
 
     void show_panel_context(HWND wnd, POINT point) {
@@ -1548,14 +1750,20 @@ private:
     }
 
     void show_group_context(HWND wnd, int group_index, POINT point) {
-        m_selected_group = group_index;
-        m_drawer_selected = -1;
+        if (!is_group_selected(group_index)) {
+            clear_drawer_selection();
+            set_single_selection(group_index);
+        } else {
+            m_selected_group = group_index;
+        }
         show_group_context_for(wnd, m_groups[group_index], point, false, group_index);
     }
 
     void show_group_context_for(HWND wnd, const library_group& group, POINT point, bool is_drawer, int item_index) {
-        (void)is_drawer; (void)item_index;
-        select_group_in_playlist(group);
+        const size_t selection_count = is_drawer ? m_drawer_selected_set.size() : m_selected_groups.size();
+        const bool multi_selected = selection_count > 1;
+        const auto target_tracks = collect_tracks_for_selection(is_drawer, group);
+        select_tracks_in_playlist(target_tracks);
         InvalidateRect(wnd, nullptr, FALSE);
 
         HMENU menu = CreatePopupMenu();
@@ -1592,11 +1800,11 @@ private:
         std::string rep_parent_key;
         size_t rep_parent_layer = 0;
         bool can_pin_rep = false;
-        if (is_drawer && m_drawer_open && !m_drawer_parent_key.empty()) {
+        if (is_drawer && m_drawer_open && !m_drawer_parent_key.empty() && !multi_selected) {
             rep_parent_key = m_drawer_parent_key;
             rep_parent_layer = m_group_stack.size();
             can_pin_rep = true;
-        } else if (!is_drawer && !m_group_stack.empty()) {
+        } else if (!is_drawer && !m_group_stack.empty() && !multi_selected) {
             rep_parent_layer = m_group_stack.size() - 1;
             if (m_current_display_mode == 1) rep_parent_key = section_parent_key_for_group(item_index);
             if (rep_parent_key.empty() && !m_group_key_path.empty()) rep_parent_key = m_group_key_path.back();
@@ -1623,7 +1831,7 @@ private:
             const unsigned flags = contextmenu_manager::flag_show_shortcuts
                 | ((GetKeyState(VK_SHIFT) & 0x8000) ? contextmenu_manager::flag_view_full : contextmenu_manager::flag_view_reduced);
             pfc::list_t<metadb_handle_ptr> context_items;
-            for (const auto& track : group.tracks) context_items.add_item(track);
+            for (const auto& track : target_tracks) context_items.add_item(track);
             native->init_context(context_items, flags);
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             contextmenu_manager::win32_build_menu(menu, native->get_root(), native_context_base, 50000);
@@ -1725,9 +1933,9 @@ private:
             }
         }
         else if (command >= playlist_send_base && command < playlist_send_base + playlist_count)
-            send_group_to_playlist(group, command - playlist_send_base, false);
+            send_tracks_to_playlist(target_tracks, command - playlist_send_base, false);
         else if (command >= playlist_add_base && command < playlist_add_base + playlist_count)
-            send_group_to_playlist(group, command - playlist_add_base, true);
+            send_tracks_to_playlist(target_tracks, command - playlist_add_base, true);
         else if (command >= native_context_base && command < native_context_base + 50000 && native.is_valid())
             native->execute_by_id(command - native_context_base);
     }
@@ -1776,21 +1984,21 @@ private:
         case click_action::select_group:
             if (is_drawer) m_drawer_selected = item_index;
             else m_selected_group = item_index;
-            if (!m_browse_library) select_group_in_playlist(group);
+            if (!m_browse_library) select_tracks_in_playlist(collect_tracks_for_selection(is_drawer, group));
             break;
         case click_action::open_group:
             if (is_drawer) enter_from_drawer(wnd, item_index);
             else enter_group(item_index);
             break;
         case click_action::replace_active_playlist:
-            add_group_to_playlist(group, true);
+            add_tracks_to_playlist(collect_tracks_for_selection(is_drawer, group), true);
             break;
         case click_action::append_active_playlist:
-            add_group_to_playlist(group, false);
+            add_tracks_to_playlist(collect_tracks_for_selection(is_drawer, group), false);
             break;
         case click_action::add_to_playback_queue: {
             auto playlists = playlist_manager::get();
-            for (const auto& track : group.tracks) playlists->queue_add_item(track);
+            for (const auto& track : collect_tracks_for_selection(is_drawer, group)) playlists->queue_add_item(track);
             break;
         }
         }
@@ -1815,13 +2023,67 @@ private:
         ui_control::get()->show_preferences(guid_grouping_preferences_page);
     }
 
+    static std::string fold_for_search(const std::string& input) {
+        if (input.empty()) return {};
+        const std::wstring wide = widen(input.c_str());
+        if (wide.empty()) return {};
+        const int needed = FoldStringW(MAP_COMPOSITE, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0);
+        std::wstring decomposed;
+        if (needed > 0) {
+            decomposed.resize(static_cast<size_t>(needed));
+            FoldStringW(MAP_COMPOSITE, wide.c_str(), static_cast<int>(wide.size()), decomposed.data(), needed);
+        } else {
+            decomposed = wide;
+        }
+        std::wstring out;
+        out.reserve(decomposed.size());
+        for (wchar_t ch : decomposed) {
+            // Skip combining diacritical marks.
+            if ((ch >= 0x0300 && ch <= 0x036F)
+                || (ch >= 0x1AB0 && ch <= 0x1AFF)
+                || (ch >= 0x1DC0 && ch <= 0x1DFF)
+                || (ch >= 0x20D0 && ch <= 0x20FF)
+                || (ch >= 0xFE20 && ch <= 0xFE2F)) {
+                continue;
+            }
+            // Fullwidth ASCII -> standard ASCII.
+            if (ch >= 0xFF01 && ch <= 0xFF5E) {
+                ch = static_cast<wchar_t>(ch - 0xFEE0);
+            } else if (ch == 0x3000) {
+                ch = L' ';
+            }
+            switch (ch) {
+            case 0x00DF: case 0x1E9E: out += L"ss"; continue; // ß, ẞ
+            case 0x00C6: case 0x00E6: out += L"ae"; continue; // Æ, æ
+            case 0x0152: case 0x0153: out += L"oe"; continue; // Œ, œ
+            case 0x00D8: case 0x00F8: out.push_back(L'o'); continue; // Ø, ø
+            case 0x0110: case 0x0111: case 0x00D0: case 0x00F0: out.push_back(L'd'); continue; // Đ, đ, Ð, ð
+            case 0x0141: case 0x0142: out.push_back(L'l'); continue; // Ł, ł
+            case 0x00DE: case 0x00FE: out += L"th"; continue; // Þ, þ
+            case 0x0131: out.push_back(L'i'); continue; // ı
+            case 0x0126: case 0x0127: out.push_back(L'h'); continue; // Ħ, ħ
+            case 0x0166: case 0x0167: out.push_back(L't'); continue; // Ŧ, ŧ
+            case 0x014A: case 0x014B: out.push_back(L'n'); continue; // Ŋ, ŋ
+            case 0x2018: case 0x2019: case 0x02BC: out.push_back(L'\''); continue; // curly quotes
+            case 0x201C: case 0x201D: out.push_back(L'"'); continue;
+            case 0x2013: case 0x2014: case 0x2212: out.push_back(L'-'); continue; // en/em/minus dash
+            default: out.push_back(ch); break;
+            }
+        }
+        if (!out.empty()) CharLowerBuffW(out.data(), static_cast<DWORD>(out.size()));
+        const int utf8_len = WideCharToMultiByte(CP_UTF8, 0, out.c_str(), static_cast<int>(out.size()), nullptr, 0, nullptr, nullptr);
+        if (utf8_len <= 0) return {};
+        std::string result(static_cast<size_t>(utf8_len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, out.c_str(), static_cast<int>(out.size()), result.data(), utf8_len, nullptr, nullptr);
+        return result;
+    }
+
     static bool contains_case_insensitive(const std::string& text, const std::string& query) {
         if (query.empty()) return true;
-        if (query.size() > text.size()) return false;
-        for (size_t i = 0; i + query.size() <= text.size(); ++i) {
-            if (_strnicmp(text.data() + i, query.data(), query.size()) == 0) return true;
-        }
-        return false;
+        const std::string folded_query = fold_for_search(query);
+        if (folded_query.empty()) return true;
+        const std::string folded_text = fold_for_search(text);
+        return folded_text.find(folded_query) != std::string::npos;
     }
 
     int visible_group_at(int visible_index) const {
@@ -1861,26 +2123,17 @@ private:
         ScrollWindowEx(wnd, 0, delta, &content, &content, nullptr, nullptr, SW_INVALIDATE);
     }
 
-    void add_group_to_playlist(const library_group& group, bool replace = false) {
-        if (group.tracks.empty()) return;
+    void add_tracks_to_playlist(const std::vector<metadb_handle_ptr>& tracks, bool replace = false) {
+        if (tracks.empty()) return;
         auto playlists = playlist_manager::get();
         const t_size active = playlists->get_active_playlist();
         if (active == pfc::infinite_size) return;
         if (!m_browse_library) {
-            playlists->playlist_clear_selection(active);
-            t_size first = pfc::infinite_size;
-            for (const auto& track : group.tracks) {
-                t_size index = pfc::infinite_size;
-                if (playlists->playlist_find_item(active, track, index)) {
-                    playlists->playlist_set_selection_single(active, index, true);
-                    if (first == pfc::infinite_size) first = index;
-                }
-            }
-            if (first != pfc::infinite_size) playlists->playlist_set_focus_item(active, first);
+            select_tracks_in_playlist(tracks);
             return;
         }
         pfc::list_t<metadb_handle_ptr> items;
-        for (const auto& track : group.tracks) items.add_item(track);
+        for (const auto& track : tracks) items.add_item(track);
         if (replace) {
             playlists->playlist_clear(active);
             playlists->playlist_add_items(active, items, bit_array_true());
@@ -1889,20 +2142,24 @@ private:
         }
     }
 
+    void add_group_to_playlist(const library_group& group, bool replace = false) {
+        add_tracks_to_playlist(group.tracks, replace);
+    }
+
     void start_group_drag(HWND wnd, int group_index) {
         if (group_index < 0 || static_cast<size_t>(group_index) >= m_groups.size()) return;
-        start_drag_for_group(wnd, m_groups[group_index]);
+        start_drag_for_tracks(wnd, collect_tracks_for_selection(false, m_groups[group_index]));
     }
 
     void start_drawer_group_drag(HWND wnd, int drawer_index) {
         if (drawer_index < 0 || static_cast<size_t>(drawer_index) >= m_drawer_groups.size()) return;
-        start_drag_for_group(wnd, m_drawer_groups[drawer_index]);
+        start_drag_for_tracks(wnd, collect_tracks_for_selection(true, m_drawer_groups[drawer_index]));
     }
 
-    void start_drag_for_group(HWND wnd, const library_group& group) {
-        if (group.tracks.empty()) return;
+    void start_drag_for_tracks(HWND wnd, const std::vector<metadb_handle_ptr>& tracks) {
+        if (tracks.empty()) return;
         pfc::list_t<metadb_handle_ptr> items;
-        for (const auto& track : group.tracks) items.add_item(track);
+        for (const auto& track : tracks) items.add_item(track);
         auto data = playlist_incoming_item_filter::get()->create_dataobject_ex(items);
         if (data.is_empty()) return;
         auto* source = new esplaylist_group_drop_source();
@@ -2357,7 +2614,8 @@ private:
                 const int x = 10 + col * (item_width + gap);
                 const int y = 70 + y_off - m_scroll_y;
                 if (y + th <= 64 || y >= client.bottom) continue;
-                const bool is_selected = (m_selected_group >= 0 && m_groups[m_selected_group].key == group.key)
+                const bool is_selected = is_group_selected(group_index)
+                    || (m_selected_group >= 0 && m_groups[m_selected_group].key == group.key)
                     || (m_drawer_open && m_drawer_parent_index == group_index);
                 RECT tile{ x, y, x + item_width, y + th };
                 draw_single_tile(group, tile, is_selected, m_art, group_index, pad, art_max);
@@ -2427,7 +2685,7 @@ private:
                         const int ty = body_top + pad + row * (dh + gap);
                         if (ty + dh <= 64 || ty >= client.bottom) continue;
                         RECT d_tile{ tx, ty, tx + dw, ty + dh };
-                        draw_single_tile(m_drawer_groups[di], d_tile, m_drawer_selected == static_cast<int>(di),
+                        draw_single_tile(m_drawer_groups[di], d_tile, is_drawer_selected(static_cast<int>(di)) || m_drawer_selected == static_cast<int>(di),
                             m_drawer_art, static_cast<int>(di), pad, d_art_max);
                     }
                 }
@@ -2489,6 +2747,11 @@ private:
     int m_content_height{};
     int m_view_height{};
     int m_selected_group{ -1 };
+    int m_selection_anchor{ -1 };
+    std::unordered_set<int> m_selected_groups;
+    bool m_pending_collapse_click{};
+    bool m_pending_collapse_drawer{};
+    int m_pending_collapse_index{ -1 };
     bool m_restore_state_pending{};
     bool m_setting_search_text{};
     bool m_keep_scroll_on_search_result{};
@@ -2513,6 +2776,8 @@ private:
     uint64_t m_drawer_art_generation{};
     std::shared_ptr<std::atomic<uint64_t>> m_drawer_art_gen_atomic{ std::make_shared<std::atomic<uint64_t>>(0) };
     int m_drawer_selected{ -1 };
+    int m_drawer_selection_anchor{ -1 };
+    std::unordered_set<int> m_drawer_selected_set;
     int m_drawer_section_index{ -1 };
     int m_drawer_after_row{ -1 };
     int m_drawer_y{};
