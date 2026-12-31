@@ -1,8 +1,8 @@
 # Strata (`foo_strata`)
 
-A native x64 layered library and playlist browser component for **foobar2000 v2+**, inspired by the x86-only EsPlaylist (`foo_uie_esplaylist`).
+A native x64 layered library and playlist browser component for **foobar2000 v2+**, inspired by EsPlaylist (`foo_uie_esplaylist`). Built for use with Columns UI (Playlist views → Strata).
 
-It registers as a **Columns UI** panel (**Playlist views → Strata**). A Default UI element registration is also present as a scaffold while development focuses on the Columns UI panel.
+<img src="media/strata-demo-1.gif" alt="Demonstration GIF of navigating a music library using Strata in foobar2000" width="80%" height="40%"/>
 
 ## Features
 
@@ -46,9 +46,9 @@ Strata provides the following custom fields and functions for group title and si
 - **PowerShell 5.1+** (included with Windows)
 - Optional: **Git** (used to clone `columns_ui-sdk`; falls back to a zip download if unavailable) and **7-Zip** (only needed if the foobar2000 SDK archive uses `.7z`).
 
-### External SDKs (not committed to this repo)
+### SDKs
 
-To keep this repository focused on Strata's own source code, external SDKs live under `third-party/` and are excluded via `.gitignore`:
+External SDKs required to build this component should be placed in `third-party/` (the build script will attempt to download these if not found):
 
 - [foobar2000 SDK](https://www.foobar2000.org/SDK) — placed in `third-party/SDK-YYYY-MM-DD/`
 - [Columns UI SDK](https://github.com/reupen/columns_ui-sdk) — placed in `third-party/columns_ui-sdk/`

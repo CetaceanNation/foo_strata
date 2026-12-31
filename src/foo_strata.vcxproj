@@ -26,7 +26,7 @@
     <Link><SubSystem>Windows</SubSystem><GenerateDebugInformation>true</GenerateDebugInformation><AdditionalDependencies>$(Fb2kSdkDir)\foobar2000\shared\shared-x64.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="main.cpp" /><ClCompile Include="ui_element.cpp" />
+    <ClCompile Include="main.cpp" />
     <ClCompile Include="strata_config.cpp" /><ClCompile Include="strata_cache.cpp" />
     <ClCompile Include="strata_titleformat.cpp" /><ClCompile Include="strata_prefs.cpp" />
     <ClCompile Include="columns_ui_panel.cpp" />
