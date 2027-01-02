@@ -538,10 +538,45 @@ public:
                         execute_click_action(wnd, group_index, action);
                 }
                 InvalidateRect(wnd, nullptr, FALSE);
-            } else if (client_point.y >= 64 && (!m_selected_groups.empty() || m_selected_group >= 0 || !m_drawer_selected_set.empty() || m_drawer_selected >= 0)) {
-                clear_selection();
-                clear_drawer_selection();
-                InvalidateRect(wnd, nullptr, FALSE);
+            } else {
+                const int header_index = section_header_at_point(wnd, client_point);
+                if (header_index >= 0) {
+                    const auto& sec = m_sections[header_index];
+                    clear_drawer_selection();
+                    const bool all_selected = std::all_of(sec.visible_indices.begin(), sec.visible_indices.end(),
+                        [this](int idx) { return is_group_selected(idx); });
+                    if (shift) {
+                        const int anchor = (m_selection_anchor >= 0) ? m_selection_anchor
+                            : (m_selected_group >= 0 ? m_selected_group : sec.visible_indices.front());
+                        if (!ctrl) m_selected_groups.clear();
+                        select_range_in_view(anchor, sec.visible_indices.front());
+                        select_range_in_view(anchor, sec.visible_indices.back());
+                        m_selected_group = sec.visible_indices.front();
+                        m_selection_anchor = anchor;
+                    } else if (ctrl) {
+                        if (all_selected) {
+                            for (int idx : sec.visible_indices) m_selected_groups.erase(idx);
+                            m_selected_group = m_selected_groups.empty() ? -1 : *m_selected_groups.begin();
+                        } else {
+                            for (int idx : sec.visible_indices) m_selected_groups.insert(idx);
+                            m_selected_group = sec.visible_indices.front();
+                            m_selection_anchor = sec.visible_indices.front();
+                        }
+                    } else {
+                        m_selected_groups.clear();
+                        for (int idx : sec.visible_indices) m_selected_groups.insert(idx);
+                        m_selected_group = sec.visible_indices.front();
+                        m_selection_anchor = sec.visible_indices.front();
+                    }
+                    if (!m_browse_library && m_selected_group >= 0) {
+                        select_tracks_in_playlist(collect_tracks_for_selection(false, m_groups[m_selected_group]));
+                    }
+                    InvalidateRect(wnd, nullptr, FALSE);
+                } else if (client_point.y >= 64 && (!m_selected_groups.empty() || m_selected_group >= 0 || !m_drawer_selected_set.empty() || m_drawer_selected >= 0)) {
+                    clear_selection();
+                    clear_drawer_selection();
+                    InvalidateRect(wnd, nullptr, FALSE);
+                }
             }
             return 0;
         }
@@ -1069,7 +1104,7 @@ private:
         const auto& preset = presets[preset_index];
         const size_t next_layer = m_group_stack.size() + 1;
         if (next_layer >= preset.layers.size() || group_index < 0 || static_cast<size_t>(group_index) >= m_groups.size()) return false;
-        if (m_drawer_open && m_drawer_parent_key == m_groups[group_index].key) {
+        if (m_drawer_open && m_drawer_parent_index == group_index) {
             close_drawer(wnd);
             return true;
         }
@@ -1550,6 +1585,18 @@ private:
     bool library_is_initialized() const {
         try { return library_manager_v4::get()->is_initialized(); }
         catch (...) { return true; }
+    }
+
+    int section_header_at_point(HWND wnd, POINT point) const {
+        if (point.y < 64) return -1;
+        const int hdr_h = cur_section_header_height();
+        for (size_t si = 0; si < m_sections.size(); ++si) {
+            const auto& sec = m_sections[si];
+            if (sec.visible_indices.empty() || !sec.has_header) continue;
+            const int hy = 70 + sec.header_y - m_scroll_y;
+            if (point.y >= hy && point.y < hy + hdr_h) return static_cast<int>(si);
+        }
+        return -1;
     }
 
     int group_at_point(HWND wnd, POINT point) const {
@@ -2615,7 +2662,6 @@ private:
                 const int y = 70 + y_off - m_scroll_y;
                 if (y + th <= 64 || y >= client.bottom) continue;
                 const bool is_selected = is_group_selected(group_index)
-                    || (m_selected_group >= 0 && m_groups[m_selected_group].key == group.key)
                     || (m_drawer_open && m_drawer_parent_index == group_index);
                 RECT tile{ x, y, x + item_width, y + th };
                 draw_single_tile(group, tile, is_selected, m_art, group_index, pad, art_max);
